@@ -7,7 +7,7 @@ local C = {}
 
 local SUBCOMMANDS = {
     "on", "off", "toggle", "status", "channel", "add", "new", "list", "test", "remove",
-    "enable", "disable", "timer", "ignore", "redeem", "protect", "unprotect", "set", "reload", "help",
+    "enable", "disable", "timer", "ignore", "redeem", "protect", "unprotect", "roles", "set", "reload", "help",
     "cancel", "back", "rule", "rename", "helix",
 }
 local TIMER_VERBS = { "add", "list", "on", "off", "reset", "set", "remove", "format", "category", "skip" }
@@ -144,6 +144,9 @@ local function candidates(args)
         if n == 1 then return { "add", "remove", "list", "fetch" } end
         if n == 2 and prev == "remove" then return cfg.ignore_users end
         if args[2] == "fetch" then return { "mods", "vips", "all", "preview" } end
+    elseif sub == "roles" then
+        if n == 1 then return { "list", "refresh" } end
+        if n == 2 then return cfg.channels end
     elseif sub == "helix" then
         if n == 1 then return HELIX_VERBS end
     elseif sub == "protect" then

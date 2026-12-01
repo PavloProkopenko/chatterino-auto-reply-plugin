@@ -4,6 +4,7 @@ local json = require("chatterino.json")
 local names = require("names")
 local util = require("util")
 local rules = require("rules")
+local roles = require("roles")
 
 local M = {}
 local FILE = "config.json"
@@ -36,6 +37,7 @@ function M.defaults()
         mute_lurkers = false, -- false: target must have chatted in the last 2h
         backfire = true, -- protected target -> the redeemer gets the mute
         helix_enabled = false, -- opt-in Twitch API (rewards via EventSub, user lookup, mods/VIPs)
+        roles_cache = {}, -- plugin-owned: channel -> {mods, vips, fetched_at} from the IVR API (roles.lua)
     }
 end
 
@@ -134,6 +136,7 @@ function M.parse(raw, quiet)
         end
         cfg.unprotect_users = clean
     end
+    cfg.roles_cache = roles.sanitize(cfg.roles_cache)
     if type(cfg.next_redeem_id) ~= "number" then cfg.next_redeem_id = 1 end
     if type(cfg.mute_lurkers) ~= "boolean" then cfg.mute_lurkers = false end
     if type(cfg.backfire) ~= "boolean" then cfg.backfire = true end

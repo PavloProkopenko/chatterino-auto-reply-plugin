@@ -4,6 +4,7 @@ local config = require("config")
 local rules = require("rules")
 local N = require("names")
 local helix = require("helix")
+local roles_list = require("roles")
 
 local E = {}
 
@@ -527,6 +528,7 @@ function E.start_poll()
         E.sync_hooks()
         pcall(E.check_timers)
         pcall(helix.sync_eventsub)
+        pcall(roles_list.sync, E.cfg, E.save, E.roles_needed)
         c2.later(tick, POLL_MS)
     end
     c2.later(tick, POLL_MS)
@@ -572,6 +574,7 @@ function E.apply_external(newcfg)
     newcfg.next_timer_id = math.max(newcfg.next_timer_id or 1, old.next_timer_id or 1)
     newcfg.next_redeem_id = math.max(newcfg.next_redeem_id or 1, old.next_redeem_id or 1)
     newcfg.active_until = old.active_until
+    newcfg.roles_cache = old.roles_cache -- plugin-owned, never written by the web UI
     E.cfg = newcfg
     E.live_snap = E.snapshot_live(newcfg)
     local wanted = {}
@@ -895,6 +898,27 @@ local function has_redeems(chan_name)
     return false
 end
 
+-- Does anything in this channel use the moderator/VIP list? A redeem rule (mute protection) or an
+-- enabled rule/timer that skips moderators. Only such channels are fetched from IVR.
+function E.roles_needed(chan_name)
+    for _, r in ipairs(E.cfg.redeems) do
+        if r.channel == chan_name and r.enabled ~= false then
+            return true
+        end
+    end
+    for _, t in ipairs(E.cfg.timers) do
+        if t.channel == chan_name and t.enabled and E.skips_mods(t) then
+            return true
+        end
+    end
+    for _, r in ipairs(E.cfg.rules) do
+        if r.enabled ~= false and rules.applies_to_channel(r, chan_name) and E.skips_mods(r) then
+            return true
+        end
+    end
+    return false
+end
+
 -- Remembers who chatted recently and who wears a moderator badge.
 local function note_user(chan_name, msg, login)
     if login == "" or not has_redeems(chan_name) then
@@ -950,6 +974,12 @@ local function protection_reason(chan_name, login, me)
     end
     if mods[chan_name .. "|" .. login] == true then
         return "moderator badge seen in chat"
+    end
+    local role = roles_list.role(E.cfg, chan_name, login)
+    if role == "mod" then
+        return "moderator (channel list)"
+    elseif role == "vip" then
+        return "VIP (channel list)"
     end
     return nil
 end
@@ -1345,7 +1375,8 @@ function E.on_message(chan_name, ch, msg, replaced)
     local mod_known, mod_value
     local function is_mod()
         if not mod_known then
-            mod_known, mod_value = true, rules.has_mod_badge(msg) == true
+            mod_known = true
+            mod_value = roles_list.role(E.cfg, chan_name, sender) == "mod" or rules.has_mod_badge(msg) == true
         end
         return mod_value
     end

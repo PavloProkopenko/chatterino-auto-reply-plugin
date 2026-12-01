@@ -7,6 +7,7 @@ local U = require("ux")
 local W = require("wizard")
 local N = require("names")
 local helix = require("helix")
+local roles = require("roles")
 
 local M = {}
 
@@ -134,7 +135,18 @@ local TOPICS = {
             "Игнор-список: сообщения этих пользователей не вызывают ответ (например, другие боты вроде Nightbot). Ваш собственный аккаунт игнорируется всегда.",
             "/autoreply ignore add|remove|list <пользователь>",
             "С включённым Twitch API (help helix) список модераторов и VIP канала можно загрузить сам: fetch добавит их в игнор-список (preview только покажет, ничего не меняя). Команда выполняется в окне нужного канала.",
-            "/autoreply ignore fetch [mods|vips|all] [preview]",
+            "/autoreply ignore fetch [mods|vips|all] [preview] [channel=<канал>]",
+            "Для канала владельца Twitch-входа используется Twitch API, для любого другого канала (и если API не сработал) публичный сервис IVR: он работает без входа, в том числе когда вы только модератор канала.",
+        },
+    },
+    {
+        key = "roles", aliases = {},
+        summary = "списки модераторов и VIP отслеживаемых каналов (авто-загрузка)",
+        lines = {
+            "Плагин сам раз в 30 минут загружает модераторов и VIP отслеживаемых каналов, где они нужны: есть правило награды или включённое правило/счётчик с пропуском модераторов (публичный сервис IVR, вход не нужен) и хранит их в config.json (roles_cache). Каждая загрузка заменяет прежний список, поэтому тот, кто перестал быть модератором, пропадает сам.",
+            "Эти списки работают вместе с проверкой значка модератора: модераторы и VIP не получают мут от награды (исключение: unprotect add), а при включённом skipmods модераторы не запускают ответы.",
+            "/autoreply roles list [канал]  - показать сохранённый список",
+            "/autoreply roles refresh [канал]  - обновить сейчас",
         },
     },
     {
@@ -715,34 +727,98 @@ local function cmd_rule_op(ctx, words, op)
     say(ctx, string.format("правило %s %s.", N.label(rule), RULE_OP_DONE[op]))
 end
 
--- ignore fetch [mods|vips|all] [preview]: pull moderators/VIPs of this channel via Twitch API.
+-- ignore fetch [mods|vips|all] [preview] [channel=<name>]: moderators/VIPs of a channel into the
+-- ignore list. Twitch API (Helix) for the channel of the logged-in account; the public IVR API
+-- for every other channel and whenever Helix fails.
 local function cmd_ignore_fetch(ctx, words)
-    local kind, preview = "all", false
+    local usage = "использование: /autoreply ignore fetch [mods|vips|all] [preview] [channel=<канал>]"
+    local kind, preview, chan = "all", false, nil
     for i = 4, #words do
         local w = words[i]:lower()
         if w == "mods" or w == "vips" or w == "all" then
             kind = w
         elseif w == "preview" then
             preview = true
+        elseif w:match("^channel=") then
+            chan = util.norm_channel(w:sub(9))
+            if chan == "" or not chan:match("^[%w_]+$") then
+                say(ctx, usage)
+                return
+            end
         else
-            say(ctx, "использование: /autoreply ignore fetch [mods|vips|all] [preview]")
+            say(ctx, usage)
             return
         end
     end
-    if not helix.ready() then
-        say(ctx, "нужен Twitch API: /autoreply set helix on, затем /autoreply helix login (см. /autoreply help helix).")
-        return
-    end
-    local okid, id = pcall(function() return ctx.channel:get_twitch_id() end)
-    if not okid or type(id) ~= "string" or id == "" then
-        say(ctx, "не удалось определить канал Twitch: выполните команду в окне канала Twitch.")
-        return
-    end
+    local here = util.norm_channel(ctx.channel:get_name())
+    chan = chan or here
     local me = U.my_login()
-    local found = {} -- login -> true, in order
-    local order = {}
-    local counts = {}
-    local errors = {}
+
+    local function report(counts, order)
+        if #order == 0 then
+            say(ctx, "в канале " .. chan .. " нет подходящих пользователей.")
+            return
+        end
+        table.sort(order)
+        local new = {}
+        local ignored = E.cfg.ignore_users
+        for _, l in ipairs(order) do
+            if l ~= me and not util.contains(ignored, l) then
+                new[#new + 1] = l
+            end
+        end
+        say(ctx, "найдено в " .. chan .. " (" .. table.concat(counts, ", ") .. "): " .. table.concat(order, ", "))
+        local again = "/autoreply ignore fetch " .. kind .. (chan ~= here and (" channel=" .. chan) or "")
+        if preview then
+            say(ctx, string.format("новых для игнор-списка: %d. Добавить: %s", #new, again))
+            return
+        end
+        for _, l in ipairs(new) do
+            ignored[#ignored + 1] = l
+        end
+        if #new > 0 then
+            E.save()
+        end
+        say(ctx, string.format("в игнор-список добавлено: %d (уже были или это вы: %d). Список: /autoreply ignore list", #new, #order - #new))
+    end
+
+    local function via_ivr()
+        roles.refresh(E.cfg, chan, E.save, function(entry, err)
+            if not entry then
+                say(ctx, "не удалось получить списки канала " .. chan .. " (" .. tostring(err) .. "). Ничего не изменено.")
+                return
+            end
+            local order, counts, seen = {}, {}, {}
+            local function take(label, list)
+                counts[#counts + 1] = string.format("%s: %d", label, #list)
+                for _, l in ipairs(list) do
+                    if not seen[l] then
+                        seen[l] = true
+                        order[#order + 1] = l
+                    end
+                end
+            end
+            if kind ~= "vips" then take("модераторы", entry.mods) end
+            if kind ~= "mods" then take("VIP", entry.vips) end
+            report(counts, order)
+        end)
+    end
+
+    -- Helix only for the channel of the logged-in account, and only from that channel's window
+    local use_helix = helix.ready() and chan == here and helix.login_name() == chan
+    local id
+    if use_helix then
+        local okid, v = pcall(function() return ctx.channel:get_twitch_id() end)
+        if okid and type(v) == "string" and v ~= "" then
+            id = v
+        end
+    end
+    if not id then
+        via_ivr()
+        return
+    end
+
+    local found, order, counts, errors = {}, {}, {}, {}
     local function take(label, list, err)
         if list then
             counts[#counts + 1] = string.format("%s: %d", label, #list)
@@ -757,32 +833,12 @@ local function cmd_ignore_fetch(ctx, words)
         end
     end
     local function finish()
-        for _, e in ipairs(errors) do
-            say(ctx, "не удалось получить список (" .. e .. ")")
-        end
-        if #order == 0 then
+        if #errors > 0 then
+            say(ctx, "Twitch API не сработал (" .. table.concat(errors, "; ") .. "), пробую IVR.")
+            via_ivr()
             return
         end
-        table.sort(order)
-        local new = {}
-        local ignored = E.cfg.ignore_users
-        for _, l in ipairs(order) do
-            if l ~= me and not util.contains(ignored, l) then
-                new[#new + 1] = l
-            end
-        end
-        say(ctx, "найдено (" .. table.concat(counts, ", ") .. "): " .. table.concat(order, ", "))
-        if preview then
-            say(ctx, string.format("новых для игнор-списка: %d. Добавить: /autoreply ignore fetch %s", #new, kind))
-            return
-        end
-        for _, l in ipairs(new) do
-            ignored[#ignored + 1] = l
-        end
-        if #new > 0 then
-            E.save()
-        end
-        say(ctx, string.format("в игнор-список добавлено: %d (уже были или это вы: %d). Список: /autoreply ignore list", #new, #order - #new))
+        report(counts, order)
     end
     local function do_vips()
         if kind == "mods" then
@@ -802,6 +858,40 @@ local function cmd_ignore_fetch(ctx, words)
             do_vips()
         end)
     end
+end
+
+-- roles list|refresh [channel]: the moderator/VIP cache (see help roles).
+local function cmd_roles(ctx, words)
+    local verb = (words[3] or "list"):lower()
+    local chan = util.norm_channel(words[4] or ctx.channel:get_name())
+    if verb ~= "list" and verb ~= "refresh" then
+        say(ctx, "использование: /autoreply roles list|refresh [канал]  (подробнее: /autoreply help roles)")
+        return
+    end
+    local function show()
+        local e = (E.cfg.roles_cache or {})[chan]
+        if not e then
+            local hint = util.contains(E.cfg.channels, chan)
+                and ("; он загрузится автоматически, или: /autoreply roles refresh " .. chan)
+                or (" (канал не отслеживается: /autoreply channel add " .. chan .. ")")
+            say(ctx, "для канала " .. chan .. " списка ещё нет" .. hint .. ".")
+            return
+        end
+        say(ctx, string.format("%s: модераторы (%d): %s", chan, #e.mods, #e.mods > 0 and table.concat(e.mods, ", ") or "-"))
+        say(ctx, string.format("%s: VIP (%d): %s", chan, #e.vips, #e.vips > 0 and table.concat(e.vips, ", ") or "-"))
+        say(ctx, string.format("обновлено %s назад (авто-обновление раз в %d мин)", util.format_duration(math.max(0, util.now_s() - e.fetched_at)), roles.INTERVAL_S // 60))
+    end
+    if verb == "list" then
+        show()
+        return
+    end
+    roles.refresh(E.cfg, chan, E.save, function(entry, err)
+        if not entry then
+            say(ctx, "не удалось обновить списки канала " .. chan .. " (" .. tostring(err) .. "). Прежний список сохранён.")
+            return
+        end
+        show()
+    end)
 end
 
 local function cmd_ignore(ctx, words)
@@ -1470,6 +1560,8 @@ function M.handle(ctx)
         cmd_unprotect(ctx, words)
     elseif sub == "helix" then
         cmd_helix(ctx, words)
+    elseif sub == "roles" then
+        cmd_roles(ctx, words)
     elseif sub == "set" then
         cmd_set(ctx, words)
     elseif sub == "reload" then
