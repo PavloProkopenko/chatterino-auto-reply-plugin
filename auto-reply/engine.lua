@@ -821,7 +821,10 @@ local function enqueue(channel, text, command, thread)
         end
     end
     if #queue >= MAX_QUEUE then
-        table.remove(queue, 1)
+        local dropped = table.remove(queue, 1)
+        if E.debug_redeem and dropped and dropped.command then
+            E.notify("redeem debug: send queue is full, the oldest message was dropped: " .. tostring(dropped.text))
+        end
     end
     queue[#queue + 1] = { channel = channel, text = text, command = command, thread = thread }
     schedule_pump(FIRST_DELAY_MS)
@@ -904,17 +907,41 @@ local function note_user(chan_name, msg, login)
     end
 end
 
-local function is_protected(chan_name, login, me)
-    if login == chan_name or login == me then
-        return true -- the channel owner cannot be muted, and never ourselves
+-- redeem debug line (only while `redeem debug on`): why a redemption stopped or what was decided.
+local function rdebug(ch, fmt, ...)
+    if E.debug_redeem then
+        E.notify("redeem debug: " .. string.format(fmt, ...), ch)
+    end
+end
+
+-- Why `login` cannot be muted by a reward, or nil when they can.
+local function protection_reason(chan_name, login, me)
+    if login == chan_name then
+        return "channel owner" -- the channel owner cannot be muted
+    end
+    if login == me then
+        return "your own account" -- never ourselves
     end
     if util.contains(E.cfg.unprotect_users, login) ~= nil then
-        return false -- an explicit exception wins over badges, protect_users, bots and ignore_users
+        return nil -- an explicit exception wins over badges, protect_users, bots and ignore_users
     end
-    return util.contains(E.cfg.protect_users, login) ~= nil
-        or util.contains(E.cfg.ignore_users, login) ~= nil
-        or DEFAULT_BOTS[login] == true
-        or mods[chan_name .. "|" .. login] == true
+    if util.contains(E.cfg.protect_users, login) ~= nil then
+        return "listed in protect_users"
+    end
+    if util.contains(E.cfg.ignore_users, login) ~= nil then
+        return "listed in ignore_users"
+    end
+    if DEFAULT_BOTS[login] == true then
+        return "known bot"
+    end
+    if mods[chan_name .. "|" .. login] == true then
+        return "moderator badge seen in chat"
+    end
+    return nil
+end
+
+local function is_protected(chan_name, login, me)
+    return protection_reason(chan_name, login, me) ~= nil
 end
 
 local function debug_dump(ch, msg, flags, title)
@@ -953,7 +980,7 @@ local function pick_redeem(chan_name, title, reward_id)
     for _, r in ipairs(E.cfg.redeems) do
         if redeem_matches(r, chan_name, title, reward_id) then
             if reward_id and r.reward_id then
-                return r -- matched by id
+                return r, "reward id" -- matched by id
             end
             local rt = rules.lower(r.title)
             if rt == lt then
@@ -963,7 +990,25 @@ local function pick_redeem(chan_name, title, reward_id)
             end
         end
     end
-    return exact or best
+    if exact then
+        return exact, "exact title"
+    end
+    return best, best and "longest title in the reward text" or nil
+end
+
+-- redeem debug: which rule was picked, why, and what it is bound to.
+local function debug_pick(ch, via, rule, how, reward_id)
+    if not E.debug_redeem then
+        return
+    end
+    local text
+    if rule then
+        text = string.format("picked #%d «%s» -> %s (%s; reward id on the rule: %s)", rule.id, tostring(rule.title),
+            tostring(rule.action), how or "?", tostring(rule.reward_id))
+    else
+        text = "no redeem rule matches"
+    end
+    E.notify(string.format("redeem debug (%s): %s; event reward id: %s", via, text, tostring(reward_id)), ch)
 end
 
 -- Marks a redemption as handled. Returns false when it was handled before.
@@ -985,28 +1030,42 @@ end
 -- Last step: the target is known. verified = Twitch confirmed the account exists.
 local function apply_redeem(chan_name, ch, rule, target, sender, me, verified)
     if rule.action == "untimeout" then
+        rdebug(ch, "decision: /untimeout %s (rule #%s «%s», redeemed by %s; no protection checks for untimeout)",
+            target, tostring(rule.id), tostring(rule.title), sender)
         enqueue(chan_name, "/untimeout " .. target, true)
         E.notify(string.format("%s: размут %s.", sender, target), ch)
         return
     end
     local victim = target
-    if is_protected(chan_name, target, me) then
+    local why = protection_reason(chan_name, target, me)
+    if why then
         if not E.cfg.backfire then
+            rdebug(ch, "decision: nothing. target %s is protected (%s) and backfire is off", target, why)
             E.notify(string.format("%s: мут %s не выполнен: пользователь защищён.", sender, target), ch)
             return
         end
-        if is_protected(chan_name, sender, me) then
+        local swhy = protection_reason(chan_name, sender, me)
+        if swhy then
+            rdebug(ch, "decision: nothing. target %s is protected (%s), backfire is on, but the redeemer %s is protected too (%s)",
+                target, why, sender, swhy)
             E.notify(string.format("%s: целился в защищённого %s, но сам тоже защищён; ничего не сделано.", sender, target), ch)
             return
         end
         victim = sender
+        rdebug(ch, "decision: /timeout the REDEEMER %s instead (backfire): target %s is protected (%s)", sender, target, why)
         E.notify(string.format("%s: целился в защищённого %s, мут получает он сам.", sender, target), ch)
     elseif not verified and not E.cfg.mute_lurkers then
         local t = seen[chan_name .. "|" .. target]
         if not t or util.now_s() - t > SEEN_WINDOW_S then
+            rdebug(ch, "decision: nothing. %s was not seen in chat in the last 2 h and mutelurkers is off (and Twitch did not confirm the account)", target)
             E.notify(string.format("%s: мут %s не выполнен: его не было в чате за последние 2 часа (проверьте ник).", sender, target), ch)
             return
         end
+        rdebug(ch, "decision: /timeout %s %ds (seen in chat recently, not protected)", victim, rule.seconds)
+    else
+        rdebug(ch, "decision: /timeout %s %ds (%s, not protected%s)", victim, rule.seconds,
+            verified and "account confirmed by Twitch" or "mutelurkers is on",
+            util.contains(E.cfg.unprotect_users, target) and "; has a mute exception" or "")
     end
     enqueue(chan_name, string.format("/timeout %s %d", victim, rule.seconds), true)
     E.notify(string.format("%s: мут %s на %s.", sender, victim, util.format_duration(rule.seconds)), ch)
@@ -1016,11 +1075,13 @@ end
 -- (chat path: the whole message text, parse_target skips the "Redeemed ... <cost>" part).
 local function run_redeem(chan_name, ch, rule, input, me, sender)
     if not ch then
+        rdebug(nil, "stopped: channel %s is not open in a window", chan_name)
         E.notify(string.format("награда «%s»: канал %s не открыт в окне, действие пропущено.", rule.title, chan_name))
         return
     end
     local okmod, ismod = pcall(function() return ch:is_mod() or ch:is_broadcaster() end)
     if not okmod or not ismod then
+        rdebug(ch, "stopped: your account is not a moderator or the broadcaster in %s (is_mod unreadable: %s)", chan_name, tostring(not okmod))
         if not warned_mod[chan_name] then
             warned_mod[chan_name] = true
             E.notify("в " .. chan_name .. " нет прав модератора, награды-модерация не работают.", ch)
@@ -1029,14 +1090,18 @@ local function run_redeem(chan_name, ch, rule, input, me, sender)
     end
     local target, err = rules.parse_target(input)
     if not target then
+        rdebug(ch, "stopped: no usable nickname in the input [%s]: %s", tostring(input), tostring(err))
         E.notify(string.format("%s (%s): не выполнено: %s.", sender, rule.title, err), ch)
         return
     end
     if not helix.ready() then
+        rdebug(ch, "target nickname: %s (Twitch API not used for the lookup)", target)
         apply_redeem(chan_name, ch, rule, target, sender, me, false)
         return
     end
     helix.get_user(target, function(user, herr)
+        rdebug(ch, "target nickname: %s, Twitch lookup: %s", target,
+            user and ("found as " .. tostring(user.login)) or (herr and ("error: " .. tostring(herr)) or "no such user"))
         if user then
             apply_redeem(chan_name, ch, rule, user.login, sender, me, true)
         elseif herr then
@@ -1052,20 +1117,25 @@ end
 -- redeem rule), so normal rules must not run on it.
 local function handle_redeem(chan_name, ch, msg, text, me, sender, flags)
     if not has_redeems(chan_name) then
+        rdebug(ch, "ignored: no redeem rules for channel %s (this message is handled as a normal chat message)", chan_name)
         return false
     end
     local title = rules.reward_title(msg)
     if E.debug_redeem then
         debug_dump(ch, msg, flags, title)
     end
-    local rule = pick_redeem(chan_name, title or text, nil)
+    local rule, how = pick_redeem(chan_name, title or text, nil)
+    debug_pick(ch, helix.covers(chan_name) and "chat, Twitch API does the action" or "chat", rule, how, nil)
     if not rule then
+        rdebug(ch, "stopped: no enabled redeem rule for this channel matches the reward (handled as a normal chat message)")
         return false
     end
     if helix.covers(chan_name) then
+        rdebug(ch, "chat line only consumed: the Twitch API (EventSub) does the action. If no 'redeem debug (EventSub)' line follows, the event did not arrive (check /autoreply helix status)")
         return true -- the EventSub event does the work (exact reward id and input)
     end
     if not first_time(msg.id) then
+        rdebug(ch, "stopped: this message was already handled (duplicate message id)")
         return true
     end
     run_redeem(chan_name, ch, rule, text, me, sender)
@@ -1083,8 +1153,19 @@ function E.on_redemption(evt)
             tostring(evt.title), tostring(evt.reward_id), tostring(evt.user_input), tostring(evt.user_login)),
             handles[chan_name] and handles[chan_name].channel or nil)
     end
-    local rule = pick_redeem(chan_name, evt.title, evt.reward_id)
-    if not rule or not E.is_active() or not first_time(evt.id) then
+    local rule, how = pick_redeem(chan_name, evt.title, evt.reward_id)
+    debug_pick(handles[chan_name] and handles[chan_name].channel or nil, "EventSub", rule, how, evt.reward_id)
+    local dch = handles[chan_name] and handles[chan_name].channel or nil
+    if not rule then
+        rdebug(dch, "stopped: no enabled redeem rule for this channel matches the reward")
+        return
+    end
+    if not E.is_active() then
+        rdebug(dch, "stopped: auto-reply is off (/autoreply on)")
+        return
+    end
+    if not first_time(evt.id) then
+        rdebug(dch, "stopped: this event was already handled (duplicate event id)")
         return
     end
     -- remember the exact reward the first time its full title matches
@@ -1095,11 +1176,14 @@ function E.on_redemption(evt)
     end
     local acct = c2.current_account()
     if not acct or not acct:is_valid() or acct:is_anon() then
+        rdebug(dch, "stopped: no logged-in account")
         return
     end
     local me = util.norm_user(acct:login())
     local sender = util.norm_user(evt.user_login)
     if sender == "" or sender == me or util.contains(E.cfg.ignore_users, sender) then
+        rdebug(dch, "stopped: the redeemer %s is %s", sender == "" and "(unknown)" or sender,
+            sender == "" and "unknown" or sender == me and "your own account (own redemptions are ignored)" or "in ignore_users")
         return
     end
     local h = handles[chan_name]
@@ -1119,15 +1203,26 @@ local SKIP = nil
 function E.on_message(chan_name, ch, msg)
     SKIP = SKIP or skip_flags()
     local flags = msg.flags or 0
+    local redeem_bit = c2.MessageFlag.RedeemedChannelPointReward or 0
+    local is_redeem = redeem_bit ~= 0 and (flags & redeem_bit) ~= 0
+    -- a redemption that is dropped before the redeem logic: say why, only in redeem debug mode
+    local function dropped(reason)
+        if is_redeem then
+            rdebug(ch, "ignored before any redeem rule: %s", reason)
+        end
+    end
     if (flags & SKIP) ~= 0 then
+        dropped("the message carries a skipped flag (System / RecentMessage / Debug / Timeout / ...); history is never acted on")
         return
     end
     note_user(chan_name, msg, util.norm_user(msg.login_name))
     if not E.is_active() then
+        dropped("auto-reply is off (/autoreply on)")
         return
     end
     local acct = c2.current_account()
     if not acct or not acct:is_valid() or acct:is_anon() then
+        dropped("no logged-in account (or anonymous)")
         if not warned_anon then
             warned_anon = true
             E.notify("нет аккаунта, в который выполнен вход: авто-ответ не сможет отправлять сообщения.", ch)
@@ -1137,18 +1232,20 @@ function E.on_message(chan_name, ch, msg)
     local me = util.norm_user(acct:login())
     local sender = util.norm_user(msg.login_name)
     if sender == "" or sender == me then
+        dropped(sender == "" and "unknown sender" or "the redeemer is your own account (own messages are ignored)")
         return
     end
     if util.contains(E.cfg.ignore_users, sender) then
+        dropped("the redeemer " .. sender .. " is in ignore_users")
         return
     end
     local text = msg.message_text or ""
     if text == "" then
+        dropped("empty message text")
         return
     end
 
-    local redeem_bit = c2.MessageFlag.RedeemedChannelPointReward or 0
-    if redeem_bit ~= 0 and (flags & redeem_bit) ~= 0
+    if is_redeem
         and handle_redeem(chan_name, ch, msg, text, me, sender, flags) then
         return
     end
