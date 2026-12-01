@@ -944,6 +944,28 @@ local function redeem_matches(r, chan_name, title, reward_id)
     return title ~= nil and rules.lower(title):find(rules.lower(r.title), 1, true) ~= nil
 end
 
+-- Picks the redeem rule for a reward. Order in the list does not matter: a rule bound to this
+-- reward id wins, then an exact title match (case-insensitive), then the longest rule title
+-- contained in the reward title (so "Анмут чудилы" beats "Мут"); ties go to the earlier rule.
+local function pick_redeem(chan_name, title, reward_id)
+    local best, best_len, exact
+    local lt = title and rules.lower(title)
+    for _, r in ipairs(E.cfg.redeems) do
+        if redeem_matches(r, chan_name, title, reward_id) then
+            if reward_id and r.reward_id then
+                return r -- matched by id
+            end
+            local rt = rules.lower(r.title)
+            if rt == lt then
+                exact = exact or r
+            elseif not best or #rt > best_len then
+                best, best_len = r, #rt
+            end
+        end
+    end
+    return exact or best
+end
+
 -- Marks a redemption as handled. Returns false when it was handled before.
 local function first_time(id)
     if type(id) ~= "string" or id == "" then
@@ -1036,14 +1058,7 @@ local function handle_redeem(chan_name, ch, msg, text, me, sender, flags)
     if E.debug_redeem then
         debug_dump(ch, msg, flags, title)
     end
-    local hay = title or text
-    local rule
-    for _, r in ipairs(E.cfg.redeems) do
-        if redeem_matches(r, chan_name, hay, nil) then
-            rule = r
-            break
-        end
-    end
+    local rule = pick_redeem(chan_name, title or text, nil)
     if not rule then
         return false
     end
@@ -1068,13 +1083,7 @@ function E.on_redemption(evt)
             tostring(evt.title), tostring(evt.reward_id), tostring(evt.user_input), tostring(evt.user_login)),
             handles[chan_name] and handles[chan_name].channel or nil)
     end
-    local rule
-    for _, r in ipairs(E.cfg.redeems) do
-        if redeem_matches(r, chan_name, evt.title, evt.reward_id) then
-            rule = r
-            break
-        end
-    end
+    local rule = pick_redeem(chan_name, evt.title, evt.reward_id)
     if not rule or not E.is_active() or not first_time(evt.id) then
         return
     end
