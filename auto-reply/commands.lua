@@ -327,6 +327,7 @@ local function status(ctx)
     else
         state = "ВКЛ (навсегда)"
     end
+    say(ctx, "плагин: версия " .. util.VERSION)
     say(ctx, "состояние: " .. state)
     local chans = {}
     for _, c in ipairs(cfg.channels) do

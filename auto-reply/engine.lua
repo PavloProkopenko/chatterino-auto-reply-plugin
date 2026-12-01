@@ -475,6 +475,9 @@ function E.sync_hooks()
     for name, h in pairs(handles) do
         if not wanted[name] then
             pcall(function() h.conn:disconnect() end)
+            if h.conn_replaced then
+                pcall(function() h.conn_replaced:disconnect() end)
+            end
             handles[name] = nil
         end
     end
@@ -488,6 +491,9 @@ function E.sync_hooks()
             healthy = ok and res
             if not healthy then
                 pcall(function() h.conn:disconnect() end)
+                if h.conn_replaced then
+                    pcall(function() h.conn_replaced:disconnect() end)
+                end
                 handles[name] = nil
             end
         end
@@ -497,7 +503,15 @@ function E.sync_hooks()
                 local conn = ch:on_message_appended(function(msg)
                     E.on_message(name, ch, msg)
                 end)
-                handles[name] = { channel = ch, conn = conn }
+                -- Chatterino first shows a reward redemption without the "Redeemed <title>" row and swaps in the
+                -- full message once Twitch has sent the reward details: that swap is a replacement, not an append.
+                -- Older builds have no such event; the engine then polls for the replaced message instead.
+                local okr, conn_replaced = pcall(function()
+                    return ch:on_message_replaced(function(_, old, new)
+                        E.on_message_replaced(name, ch, old, new)
+                    end)
+                end)
+                handles[name] = { channel = ch, conn = conn, conn_replaced = okr and conn_replaced or nil }
             end
         end
     end
@@ -667,8 +681,8 @@ function E.status_line()
         if t.enabled and t.started_at then running = running + 1 end
     end
     local chans = #cfg.channels > 0 and table.concat(cfg.channels, ", ") or "нет"
-    return string.format("авто-ответ: %s | правил %d (активных %d) | счётчиков %d (работает %d) | каналы: %s",
-        state, #cfg.rules, usable, #cfg.timers, running, chans)
+    return string.format("авто-ответ: %s | правил %d (активных %d) | счётчиков %d (работает %d) | каналы: %s | плагин v%s",
+        state, #cfg.rules, usable, #cfg.timers, running, chans, util.VERSION)
 end
 
 -- Where to print a notice when no command has been used yet: the first open watched channel.
@@ -1115,7 +1129,30 @@ end
 
 -- Handles a redemption chat message. Returns true when it was consumed (matched a
 -- redeem rule), so normal rules must not run on it.
-local function handle_redeem(chan_name, ch, msg, text, me, sender, flags)
+-- Fallback for Leafyrino builds without Channel:on_message_replaced: look the message up again by id
+-- (0.4, 1, 2 and 4 s after it appeared) until Chatterino has swapped in the version with the reward row.
+local POLL_REWARD_MS = { 400, 600, 1000, 2000 }
+local function wait_for_reward(chan_name, ch, msg_id)
+    local h = handles[chan_name]
+    if (h and h.conn_replaced) or type(msg_id) ~= "string" or msg_id == "" then
+        return
+    end
+    local function step(i)
+        c2.later(function()
+            local ok, m = pcall(function() return ch:find_message_by_id(msg_id) end)
+            if ok and m and rules.reward_title(m) then
+                E.on_message_replaced(chan_name, ch, nil, m)
+            elseif i < #POLL_REWARD_MS then
+                step(i + 1)
+            else
+                rdebug(ch, "gave up: the message never got its reward row (4 s)")
+            end
+        end, POLL_REWARD_MS[i])
+    end
+    step(1)
+end
+
+local function handle_redeem(chan_name, ch, msg, text, me, sender, flags, replaced)
     if not has_redeems(chan_name) then
         rdebug(ch, "ignored: no redeem rules for channel %s (this message is handled as a normal chat message)", chan_name)
         return false
@@ -1124,7 +1161,21 @@ local function handle_redeem(chan_name, ch, msg, text, me, sender, flags)
     if E.debug_redeem then
         debug_dump(ch, msg, flags, title)
     end
-    local rule, how = pick_redeem(chan_name, title or text, nil)
+    -- Without the reward row the message text is only what the viewer typed: never match rule titles against it.
+    local hay = title
+    if not hay and text:lower():match("^redeemed%s") then
+        hay = text
+    end
+    if not hay then
+        if replaced then
+            rdebug(ch, "the replaced message still has no reward row; not acting on it")
+        else
+            rdebug(ch, "the reward name is not known yet (Chatterino adds the 'Redeemed <title>' row when Twitch sends the reward details); waiting for the message to be replaced")
+            wait_for_reward(chan_name, ch, msg.id)
+        end
+        return false
+    end
+    local rule, how = pick_redeem(chan_name, hay, nil)
     debug_pick(ch, helix.covers(chan_name) and "chat, Twitch API does the action" or "chat", rule, how, nil)
     if not rule then
         rdebug(ch, "stopped: no enabled redeem rule for this channel matches the reward (handled as a normal chat message)")
@@ -1190,6 +1241,29 @@ function E.on_redemption(evt)
     run_redeem(chan_name, h and h.channel or nil, rule, evt.user_input or "", me, sender)
 end
 
+-- Chatterino replaced a message (a redemption gets its "Redeemed <title>" row once Twitch has sent the reward
+-- details). Only a redemption that gains its reward row is processed, and only by the redeem logic.
+function E.on_message_replaced(chan_name, ch, old, new)
+    if type(new) ~= "table" and type(new) ~= "userdata" then
+        return
+    end
+    local ok, act = pcall(function()
+        local redeem_bit = c2.MessageFlag.RedeemedChannelPointReward or 0
+        if redeem_bit == 0 or ((new.flags or 0) & redeem_bit) == 0 then
+            return false
+        end
+        if rules.reward_title(new) == nil then
+            return false
+        end
+        return not (old and rules.reward_title(old) ~= nil) -- the old one already had the row: handled when it appeared
+    end)
+    if not (ok and act) then
+        return
+    end
+    rdebug(ch, "the message was replaced with the full reward row; processing it now")
+    E.on_message(chan_name, ch, new, true)
+end
+
 -- ---------- incoming ----------
 local function skip_flags()
     local mask = 0
@@ -1200,7 +1274,7 @@ local function skip_flags()
 end
 local SKIP = nil
 
-function E.on_message(chan_name, ch, msg)
+function E.on_message(chan_name, ch, msg, replaced)
     SKIP = SKIP or skip_flags()
     local flags = msg.flags or 0
     local redeem_bit = c2.MessageFlag.RedeemedChannelPointReward or 0
@@ -1246,8 +1320,11 @@ function E.on_message(chan_name, ch, msg)
     end
 
     if is_redeem
-        and handle_redeem(chan_name, ch, msg, text, me, sender, flags) then
+        and handle_redeem(chan_name, ch, msg, text, me, sender, flags, replaced) then
         return
+    end
+    if replaced then
+        return -- the normal rules already saw the first version of this message
     end
 
     if E.cfg.only_when_live then
